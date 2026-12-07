@@ -5,7 +5,7 @@ from tkinter import ttk, filedialog, messagebox
 import openpyxl
 from PIL import Image, ImageTk
 
-XLSX = "BUSHEHR-L3-Topology-siavash-2.xlsx"
+XLSX = "Port map database.xlsx"
 VLAN_COL = 0
 
 def classify(name):
@@ -36,6 +36,18 @@ def clean_vlan(s):
     s = (s or "").strip()
     if s.upper().endswith("-VLAN"): 
         s = s[:-5].strip()
+    # Handle range format like "10-20" or single numbers
+    if '-' in s and not s.startswith('-'):
+        # Check if it's a valid range (e.g., "10-20")
+        parts = s.split('-')
+        if len(parts) == 2:
+            try:
+                start = int(float(parts[0].strip()))
+                end = int(float(parts[1].strip()))
+                return f"{start}-{end}"
+            except (ValueError, OverflowError):
+                pass
+    # Handle single number
     try:
         f = float(s)
         if f == int(f): 
@@ -43,6 +55,25 @@ def clean_vlan(s):
     except (ValueError, OverflowError):
         pass
     return s
+
+def expand_vlan_range(vlan_str):
+    """Expand VLAN range into individual VLANs. E.g., '10-20' -> ['10', '11', ..., '20']"""
+    if not vlan_str:
+        return []
+    
+    vlan_str = vlan_str.strip()
+    if '-' in vlan_str and not vlan_str.startswith('-'):
+        parts = vlan_str.split('-')
+        if len(parts) == 2:
+            try:
+                start = int(parts[0].strip())
+                end = int(parts[1].strip())
+                if start <= end and end - start < 1000:  # Sanity check
+                    return [str(i) for i in range(start, end + 1)]
+            except (ValueError, OverflowError):
+                pass
+    
+    return [vlan_str]
 
 def read_sheet(path):
     ws = openpyxl.load_workbook(path, data_only=True).active
@@ -57,6 +88,7 @@ class Viewer:
         root.geometry("1100x650")
         self.icons = {}
         self.chains = []
+        self._drag = None  # Initialize drag state
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True)
         self.tab_topo = ttk.Frame(nb); self.tab_xl = ttk.Frame(nb)
         nb.add(self.tab_topo, text="Topology"); nb.add(self.tab_xl, text="Excel (input)")
@@ -81,12 +113,16 @@ class Viewer:
         self.search_vlans = []
         
         f = ttk.Frame(self.tab_topo); f.pack(fill="both", expand=True)
-        self.cv = tk.Canvas(f, bg="white")
+        self.cv = tk.Canvas(f, bg="white", cursor="arrow")
         sy = ttk.Scrollbar(f, orient="vertical", command=self.cv.yview)
         sx = ttk.Scrollbar(f, orient="horizontal", command=self.cv.xview)
         self.cv.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
         sy.pack(side="right", fill="y"); sx.pack(side="bottom", fill="x")
         self.cv.pack(fill="both", expand=True)
+        
+        # Status bar for node dragging feedback
+        self.status_bar = ttk.Label(self.tab_topo, text="Tip: Click and drag nodes to reposition them", relief="sunken", font=("Arial", 8))
+        self.status_bar.pack(fill="x", padx=2, pady=2)
 
         bar = ttk.Frame(self.tab_xl); bar.pack(fill="x", padx=8, pady=6)
         ttk.Button(bar, text="Open Excel...", command=self.open_file).pack(side="left")
@@ -101,11 +137,40 @@ class Viewer:
         ty.pack(side="right", fill="y"); tx.pack(side="bottom", fill="x")
         self.tree.pack(fill="both", expand=True)
 
+        # Load default icons if they exist
+        self.load_default_icons()
+        
         if os.path.exists(XLSX): 
             self.load(XLSX)
         else: 
             self.lbl.config(text="Excel not found - use Open Excel...")
 
+    def load_default_icons(self):
+        """Load default icons if they exist in the current directory"""
+        # Try different naming conventions for Router icon
+        router_names = ["Router.png", "router.png", "ROUTER.png", "Router.jpg", "router.jpg"]
+        for name in router_names:
+            if os.path.exists(name):
+                try:
+                    img = Image.open(name).convert("RGBA")
+                    img.thumbnail((100, 100), Image.Resampling.LANCZOS)
+                    self.icons["router"] = ImageTk.PhotoImage(img)
+                    break
+                except Exception:
+                    pass
+        
+        # Try different naming conventions for OTN icon
+        otn_names = ["OTN.png", "otn.png", "Otn.png", "OTN.jpg", "otn.jpg"]
+        for name in otn_names:
+            if os.path.exists(name):
+                try:
+                    img = Image.open(name).convert("RGBA")
+                    img.thumbnail((100, 100), Image.Resampling.LANCZOS)
+                    self.icons["otn"] = ImageTk.PhotoImage(img)
+                    break
+                except Exception:
+                    pass
+    
     def load_icon(self, icon_type):
         path = filedialog.askopenfilename(
             title=f"Select {icon_type.upper()} Icon Image",
@@ -264,9 +329,12 @@ class Viewer:
             i, j = e["first"]
             vlan_str = " | ".join(e["vlans"])
             elist.append((i, j, " | ".join(e["ports"]), vlan_str, len(e["dirs"]) > 1, "#555", e["vlans"]))
-            all_vlans.update(e["vlans"])
+            # Expand VLAN ranges for filtering
+            for v in e["vlans"]:
+                if v:
+                    all_vlans.update(expand_vlan_range(v))
         
-        self.search_vlans = sorted([v for v in all_vlans if v])
+        self.search_vlans = sorted([v for v in all_vlans if v], key=lambda x: (int(x) if x.isdigit() else 999999, x))
         if self.search_vlans:
             self.vlan_combo["values"] = ["همه / All"] + self.search_vlans
             self.vlan_combo.current(0)
@@ -291,7 +359,15 @@ class Viewer:
             for edge in self.g_edges_original:
                 if len(edge) >= 7:
                     edge_vlans = edge[6]
-                    if vlan_filter in edge_vlans:
+                    # Check if the filtered VLAN is in any of the edge's VLANs (including ranges)
+                    matched = False
+                    for ev in edge_vlans:
+                        if ev:
+                            expanded = expand_vlan_range(ev)
+                            if vlan_filter in expanded:
+                                matched = True
+                                break
+                    if matched:
                         self.g_edges.append(edge)
                 else:
                     self.g_edges.append(edge)
@@ -340,8 +416,14 @@ class Viewer:
             (ax, ay), (bx, by) = pos[i], pos[j]
             
             highlight_edge = False
-            if self.g_vlan_filter and edge_vlans and self.g_vlan_filter in edge_vlans:
-                highlight_edge = True
+            if self.g_vlan_filter and edge_vlans:
+                # Check if filter matches any VLAN or is within any range
+                for ev in edge_vlans:
+                    if ev:
+                        expanded = expand_vlan_range(ev)
+                        if self.g_vlan_filter in expanded:
+                            highlight_edge = True
+                            break
             
             line_width = 5 if highlight_edge else 3
             line_color = "#ff6b35" if highlight_edge else color
@@ -349,21 +431,47 @@ class Viewer:
             cv.create_line(ax, ay, bx, by, width=line_width, fill=line_color, arrow="both" if both else "last", arrowshape=(14, 16, 6), smooth=True)
             mx, my = (ax + bx) / 2, (ay + by) / 2
             
+            # Calculate offset to avoid node overlap - position text far from nodes
+            dx, dy = bx - ax, by - ay
+            dist = (dx**2 + dy**2)**0.5
+            if dist > 0:
+                # Offset perpendicular to the line for better visibility (increased distance)
+                perp_x, perp_y = -dy / dist * 50, dx / dist * 50
+                # Also check if we're too close to either endpoint and adjust
+                # Move text towards center if near edges
+                to_a = ((mx - ax)**2 + (my - ay)**2)**0.5
+                to_b = ((mx - bx)**2 + (my - by)**2)**0.5
+                if to_a < 80:  # Too close to node A
+                    shift = 0.3
+                    mx, my = ax + dx * shift, ay + dy * shift
+                elif to_b < 80:  # Too close to node B
+                    shift = 0.7
+                    mx, my = ax + dx * shift, ay + dy * shift
+            else:
+                perp_x, perp_y = 0, -50
+            
             if port and vlan:
-                t_port = cv.create_text(mx, my - 18, text=port, font=("Arial", 9, "bold"), fill="#c00000")
-                cv.create_rectangle(cv.bbox(t_port), fill="#fffacd", outline="#c00000", width=2)
+                # Port label with better positioning and larger offset
+                t_port = cv.create_text(mx + perp_x, my + perp_y - 18, text=port, font=("Arial", 9, "bold"), fill="#8b0000")
+                bbox = cv.bbox(t_port)
+                # Add padding to background rectangle for better visibility
+                cv.create_rectangle(bbox[0]-4, bbox[1]-3, bbox[2]+4, bbox[3]+3, fill="#fffacd", outline="#c00000", width=2)
                 cv.tag_raise(t_port)
                 
-                t_vlan = cv.create_text(mx, my + 12, text=vlan, font=("Arial", 9, "bold"), fill="#0066cc")
-                cv.create_rectangle(cv.bbox(t_vlan), fill="#e3f2fd", outline="#0066cc", width=2)
+                # VLAN label
+                t_vlan = cv.create_text(mx + perp_x, my + perp_y + 18, text=vlan, font=("Arial", 9, "bold"), fill="#003d82")
+                bbox = cv.bbox(t_vlan)
+                cv.create_rectangle(bbox[0]-4, bbox[1]-3, bbox[2]+4, bbox[3]+3, fill="#e3f2fd", outline="#0066cc", width=2)
                 cv.tag_raise(t_vlan)
             elif port:
-                t = cv.create_text(mx, my - 10, text=port, font=("Arial", 10, "bold"), fill="#c00000")
-                cv.create_rectangle(cv.bbox(t), fill="#fffacd", outline="#c00000", width=2)
+                t = cv.create_text(mx + perp_x, my + perp_y, text=port, font=("Arial", 10, "bold"), fill="#8b0000")
+                bbox = cv.bbox(t)
+                cv.create_rectangle(bbox[0]-4, bbox[1]-3, bbox[2]+4, bbox[3]+3, fill="#fffacd", outline="#c00000", width=2)
                 cv.tag_raise(t)
             elif vlan:
-                t = cv.create_text(mx, my - 10, text=vlan, font=("Arial", 10, "bold"), fill="#0066cc")
-                cv.create_rectangle(cv.bbox(t), fill="#e3f2fd", outline="#0066cc", width=2)
+                t = cv.create_text(mx + perp_x, my + perp_y, text=vlan, font=("Arial", 10, "bold"), fill="#003d82")
+                bbox = cv.bbox(t)
+                cv.create_rectangle(bbox[0]-4, bbox[1]-3, bbox[2]+4, bbox[3]+3, fill="#e3f2fd", outline="#0066cc", width=2)
                 cv.tag_raise(t)
 
         for i, ((x, y), name) in enumerate(zip(pos, names)):
@@ -383,8 +491,20 @@ class Viewer:
                            fill="#c00000" if hit else ("#1976d2" if is_vlan else "black"), tags=tags)
         cv.tag_bind("vnode", "<ButtonPress-1>", self.node_press)
         cv.tag_bind("vnode", "<B1-Motion>", self.node_move)
+        cv.tag_bind("vnode", "<Enter>", self.node_enter)
+        cv.tag_bind("vnode", "<Leave>", self.node_leave)
         cv.config(scrollregion=cv.bbox("all"))
 
+    def node_enter(self, event):
+        """Change cursor when entering a node"""
+        self.cv.config(cursor="hand2")
+        self.status_bar.config(text="Dragging enabled - Click and drag to move this node")
+
+    def node_leave(self, event):
+        """Change cursor back when leaving a node"""
+        self.cv.config(cursor="arrow")
+        self.status_bar.config(text="Tip: Click and drag nodes to reposition them")
+    
     def node_press(self, event):
         idx = None
         for t in self.cv.gettags("current"):
@@ -393,11 +513,13 @@ class Viewer:
         self._drag = (idx, self.cv.canvasx(event.x), self.cv.canvasy(event.y))
 
     def node_move(self, event):
+        if self._drag is None:
+            return
         idx, lx, ly = self._drag
         if idx is None: 
             return
         x, y = self.cv.canvasx(event.x), self.cv.canvasy(event.y)
-        self.g_pos[idx][0] += x - lx; 
+        self.g_pos[idx][0] += x - lx
         self.g_pos[idx][1] += y - ly
         self._drag = (idx, x, y)
         self.render_view()
@@ -415,9 +537,6 @@ class Viewer:
         self.set_view(items, pos, title, extra_links=extra_links, vlan=vlan)
 
 def main():
-    # Keep default workbook lookup next to the script or packaged EXE.
-    app_dir = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
-    os.chdir(app_dir)
     root = tk.Tk()
     Viewer(root)
     root.lift(); 
